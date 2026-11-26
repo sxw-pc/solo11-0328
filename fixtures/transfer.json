@@ -1,0 +1,20 @@
+{
+  "dataset": "museum-transfer-07",
+  "declaration": {"dataset": "museum-transfer-07", "rows_expected": 8, "spill_ceiling": 1800},
+  "runs": {
+    "east": [
+      {"key": 10, "ordinal": 0, "payload": "oxide vial"},
+      {"key": 20, "ordinal": 3, "payload": "glass receipt"},
+      {"key": 20, "ordinal": 6, "payload": "glass receipt"}
+    ],
+    "old-vault": [
+      {"key": -2, "ordinal": 4, "payload": "undated sherd"},
+      {"key": 20, "ordinal": 1, "payload": "lamp tag"},
+      {"key": 25, "ordinal": 7, "payload": "coin sleeve"}
+    ],
+    "north": [
+      {"key": 10, "ordinal": 5, "payload": "bottle slip"},
+      {"key": 20, "ordinal": 2, "payload": "ledger slip"}
+    ]
+  }
+}
