@@ -8,7 +8,8 @@ HANDLERS = {
     'check-plan': plans.plan, 'start-merge': plans.start, 'reserve': plans.resize,
     'merge-step': merge.step, 'cancel-merge': plans.cancel,
     'grant-full': edition.permit_full, 'grant-sample': edition.permit_sample,
-    'publish-edition': edition.publish,
+    'publish-edition': edition.publish, 'handoff-edition': edition.handoff,
+    'adopt-edition': edition.adopt,
 }
 
 

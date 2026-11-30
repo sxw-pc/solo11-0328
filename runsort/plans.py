@@ -72,6 +72,35 @@ def work(db, name, worker):
     return row
 
 
+def head(db, dataset_name, edition):
+    """Return the manifest currently heading one edition line, or None."""
+    row = db.execute('SELECT manifest FROM edition_heads WHERE dataset=? AND edition=?',
+                     (dataset_name, edition)).fetchone()
+    return row[0] if row else None
+
+
+def advance_head(db, dataset_name, edition, predecessor, manifest):
+    """Move one edition head, refusing any base other than the committed head."""
+    current = head(db, dataset_name, edition)
+    require(current == predecessor, 'edition_head_moved', current=current)
+    db.execute('''INSERT INTO edition_heads VALUES(?,?,?) ON CONFLICT(dataset,edition)
+                  DO UPDATE SET manifest=excluded.manifest''', (dataset_name, edition, manifest))
+    return manifest
+
+
+def record_published(db, job, plan_name, permit_name, worker, predecessor, visited, kept):
+    """Record a publication that was committed elsewhere and adopted here."""
+    db.execute('''INSERT INTO merge_work(job,plan,permit,worker,base_edition,reserved,used,
+                  visited,kept,state) VALUES(?,?,?,?,?,0,0,?,?, 'published')''',
+               (job, plan_name, permit_name, worker, predecessor, visited, kept))
+
+
+def release(db, name):
+    """Reclaim a published job's scratch reservation and close it."""
+    clear_spill(db, name)
+    db.execute("UPDATE merge_work SET state='published' WHERE job=?", (name,))
+
+
 def reserve_space(db, dataset_name, requested, own=0):
     source = dataset(db, dataset_name)
     outstanding, = db.execute('''
@@ -97,16 +126,15 @@ def start(db, data):
     old = db.execute('SELECT worker,plan,permit FROM merge_work WHERE job=?', (name,)).fetchone()
     require(old is None, 'job_already_exists', job=name)
     reserve_space(db, selected['dataset'], reserved)
-    current = db.execute('SELECT manifest FROM edition_heads WHERE dataset=? AND edition=?',
-                         (selected['dataset'], permit['edition'])).fetchone()
+    base = head(db, selected['dataset'], permit['edition'])
     state = 'ready' if selected['row_count'] == 0 else 'working'
     db.execute('''INSERT INTO merge_work(job,plan,permit,worker,base_edition,reserved,state)
                   VALUES(?,?,?,?,?,?,?)''', (name, plan_name, permit_name, worker,
-                                             current[0] if current else None, reserved, state))
+                                             base, reserved, state))
     db.execute('INSERT INTO run_positions(job,run) SELECT ?,run FROM plan_runs WHERE plan=?',
                (name, plan_name))
     return {'status': 'merge_started', 'job': name, 'state': state,
-            'edition': permit['edition'], 'reserved': reserved}
+            'edition': permit['edition'], 'base_edition': base, 'reserved': reserved}
 
 
 def resize(db, data):

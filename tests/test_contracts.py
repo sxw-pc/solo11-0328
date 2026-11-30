@@ -1,6 +1,10 @@
 from copy import deepcopy
+import json
+from pathlib import Path
 import random
 
+from runsort.journal import apply, audit, connection, recorded, snapshot
+from runsort.service import HANDLERS, SCHEMA
 from .support import SortCase
 
 
@@ -85,3 +89,266 @@ class Contracts(SortCase):
         self.assertEqual(self.ordinals(artifact['manifest']), [row['ordinal'] for row in oracle])
         self.assertEqual(artifact['input_rows'], count)
         self.assert_replay()
+
+
+# ---------------------------------------------------------------------------
+# Two desks: each owns one SQLite file and exchanges only JSON documents.
+# ---------------------------------------------------------------------------
+
+class Desk:
+    """One process: its own SQLite file, its own journal, its own commands."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.number = 0
+
+    def command(self, action, command_id=None, **data):
+        self.number += 1
+        envelope = {'id': command_id or f'{self.path.stem}-{self.number}',
+                    'action': action, 'input': data}
+        with connection(self.path, SCHEMA) as db:
+            return apply(db, HANDLERS, envelope)
+
+    def lookup(self, envelope):
+        with connection(self.path, SCHEMA, readonly=True) as db:
+            return recorded(db, envelope)
+
+    def table(self, name):
+        with connection(self.path, SCHEMA, readonly=True) as db:
+            return snapshot(db, name)
+
+    def audit(self):
+        with connection(self.path, SCHEMA, readonly=True) as db:
+            return audit(db, SCHEMA, HANDLERS)
+
+
+class Handoff(SortCase):
+    DATASET = 'museum-transfer-07'
+    RUNS = {
+        'east': [{'key': 10, 'ordinal': 0, 'payload': 'oxide vial'},
+                 {'key': 20, 'ordinal': 3, 'payload': 'glass receipt'}],
+        'old-vault': [{'key': 20, 'ordinal': 1, 'payload': 'lamp tag'}],
+        'north': [{'key': 20, 'ordinal': 2, 'payload': 'ledger slip'}],
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.exchange = Path(self.space.name) / 'exchange'
+        self.exchange.mkdir()
+
+    def desk(self, name):
+        return Desk(Path(self.space.name) / f'{name}.sqlite')
+
+    def install(self, desk):
+        """Build the four-ordinal database (fixture ordinals 0..3) on one desk."""
+        self.assertEqual(desk.command('create-dataset', dataset=self.DATASET, rows_expected=4,
+                                      spill_ceiling=4000)['status'], 'dataset_created')
+        for run, rows in self.RUNS.items():
+            self.assertEqual(desk.command('add-run', dataset=self.DATASET, run=run,
+                                          rows=rows)['status'], 'run_ingested')
+        seal = desk.command('seal-dataset', dataset=self.DATASET)['seal']
+        self.assertEqual(desk.command('check-plan', plan='plan', dataset=self.DATASET, seal=seal,
+                                      runs=list(self.RUNS))['status'], 'plan_checked')
+        self.assertEqual(desk.command('grant-sample', permit='digest-a', dataset=self.DATASET,
+                                      issuer='digest-editor', worker='clerk', stride=2,
+                                      phase=0)['status'], 'edition_authorized')
+        self.assertEqual(desk.command('grant-sample', permit='digest-b', dataset=self.DATASET,
+                                      issuer='digest-editor', worker='clerk', stride=2,
+                                      phase=1)['status'], 'edition_authorized')
+        self.assertEqual(desk.command('grant-full', permit='register', dataset=self.DATASET,
+                                      issuer='records-office', worker='clerk')['status'],
+                         'edition_authorized')
+        return seal
+
+    def merged(self, desk, job, permit, reservation=900):
+        self.assertEqual(desk.command('start-merge', job=job, plan='plan', permit=permit,
+                                      worker='clerk', reservation=reservation)['status'],
+                         'merge_started')
+        result = desk.command('merge-step', job=job, worker='clerk', limit=20)
+        self.assertEqual((result['status'], result['visited'], result['kept']),
+                         ('merge_ready', 4, 4 if permit == 'register' else 2))
+        return result
+
+    def published(self, desk, job):
+        return desk.command('publish-edition', job=job, worker='clerk')['manifest']
+
+    def write(self, name, value):
+        path = self.exchange / name
+        path.write_text(json.dumps(value, sort_keys=True), encoding='utf-8')
+        return path
+
+    def read(self, name):
+        return json.loads((self.exchange / name).read_text(encoding='utf-8'))
+
+    def ordinals(self, desk, manifest):
+        return [(row['position'], row['ordinal']) for row in desk.table('edition_rows')
+                if row['manifest'] == manifest]
+
+    def manifests(self, desk, edition=None):
+        rows = desk.table('edition_manifests')
+        return [row for row in rows if edition is None or row['edition'] == edition]
+
+    def test_digest_handoff_leaves_exactly_one_successor_of_the_old_head(self):
+        main, branch = self.desk('main'), self.desk('branch')
+        for desk in (main, branch):
+            self.install(desk)
+        # A (branch's digest) and B (main's digest) share the same old head (None).
+        # B also holds an independently authorized full register, already merged.
+        a_request = {'job': 'digest-a', 'worker': 'clerk', 'limit': 20}
+        self.merged(branch, 'digest-a', 'digest-a')
+        self.merged(main, 'digest-b', 'digest-b')
+        self.merged(main, 'register', 'register', reservation=1200)
+
+        # The main desk actually rewrites A's first item, then the process stops
+        # before the publish receipt reaches the branch.
+        self.merged(main, 'digest-a', 'digest-a', reservation=700)
+        lost = self.published(main, 'digest-a')
+        self.assertEqual(self.ordinals(main, lost['manifest']), [(0, 0), (1, 2)])
+        written = main.command('handoff-edition', 'main-out', manifest=lost['manifest'],
+                               peer='branch')
+        self.assertEqual(written['status'], 'edition_handed_off')
+        self.write('late-a.json', written['document'])
+        self.assertEqual(main.lookup({'id': 'main-out', 'action': 'handoff-edition',
+                                      'input': {'manifest': lost['manifest'],
+                                                'peer': 'branch'}})['document'],
+                         written['document'])
+
+        # Main recovers: B's register request arrives first and truly publishes.
+        register = self.published(main, 'register')
+        self.assertEqual(self.ordinals(main, register['manifest']),
+                         [(0, 0), (1, 1), (2, 2), (3, 3)])
+        self.assertEqual(self.manifests(main, 'full')[0]['manifest'], register['manifest'])
+        # B's digests still point at the old head and must not publish a second one.
+        self.assertEqual(main.command('publish-edition', job='digest-b', worker='clerk')['status'],
+                         'edition_head_moved')
+        self.assertEqual(len(self.manifests(main, 'sample')), 1)
+        # The late A is delivered to the branch, which issues it independently.
+        document = self.read('late-a.json')
+        adopted = branch.command('adopt-edition', 'branch-in', job='digest-a-in', plan='plan',
+                                 permit='digest-a', worker='clerk', handoff=document)
+        self.assertEqual(adopted['status'], 'edition_adopted')
+        self.assertEqual(adopted['manifest']['manifest'], lost['manifest'])
+        self.assertEqual(adopted['manifest']['predecessor'], lost['predecessor'])
+        self.assertEqual(self.ordinals(branch, lost['manifest']), [(0, 0), (1, 2)])
+        # One digest succesor of the old head total; no second manifest on it.
+        self.assertEqual(len(self.manifests(main, 'sample')), 1)
+        self.assertEqual(len(self.manifests(branch, 'sample')), 1)
+        self.assertEqual([row for row in self.manifests(branch, 'sample')
+                          if row['predecessor'] is None][0]['manifest'], lost['manifest'])
+        # Lost receipts are recovered from each journal, not by re-executing.
+        self.assertEqual(main.lookup({'id': 'main-out', 'action': 'handoff-edition',
+                                      'input': {'manifest': lost['manifest'],
+                                                'peer': 'branch'}}),
+                         written)
+        self.assertEqual(branch.lookup({'id': 'branch-in', 'action': 'adopt-edition',
+                                        'input': {'job': 'digest-a-in', 'plan': 'plan',
+                                                  'permit': 'digest-a', 'worker': 'clerk',
+                                                  'handoff': document}}),
+                         adopted)
+        for desk in (main, branch):
+            self.assertTrue(desk.audit()['verified'])
+
+    def test_late_receipt_cannot_confirm_the_other_edition_line(self):
+        main, branch = self.desk('main'), self.desk('branch')
+        for desk in (main, branch):
+            self.install(desk)
+        # A publishes independently at the branch; the receipt is never sent.
+        self.merged(branch, 'digest-a', 'digest-a')
+        a = branch.command('publish-edition', 'branch-a-publish', job='digest-a',
+                           worker='clerk')['manifest']
+        self.assertEqual(self.ordinals(branch, a['manifest']), [(0, 0), (1, 2)])
+        # Main's B register is independent of that and reclaims its reservation.
+        self.merged(main, 'register', 'register', reservation=1200)
+        before = [row for row in main.table('merge_work') if row['job'] == 'register'][0]
+        self.assertEqual(before['reserved'], 1200)
+        full = main.command('publish-edition', 'main-register-publish', job='register',
+                            worker='clerk')['manifest']
+        after = [row for row in main.table('merge_work') if row['job'] == 'register'][0]
+        self.assertEqual((after['reserved'], after['used'], after['state']), (0, 0, 'published'))
+        self.assertEqual(full['predecessor'], None)
+        # A's late receipt/handoff arrives after the full register committed. It
+        # may advance the digest head only; it can never become the full's base.
+        document = branch.command('handoff-edition', manifest=a['manifest'],
+                                  peer='main')['document']
+        late = main.command('adopt-edition', job='late-a', plan='plan', permit='digest-a',
+                            worker='clerk', handoff=document)
+        self.assertEqual(late['status'], 'edition_adopted')
+        self.assertEqual(late['manifest']['manifest'], a['manifest'])
+        self.assertEqual(late['manifest']['predecessor'], a['predecessor'])
+        self.assertEqual(self.manifests(main, 'full')[0]['manifest'], full['manifest'])
+        self.assertEqual(self.manifests(main, 'full')[0]['predecessor'], None)
+        # And the full register cannot be dressed up as the digest that never issued.
+        full_document = main.command('handoff-edition', manifest=full['manifest'],
+                                     peer='branch')['document']
+        refused = branch.command('adopt-edition', job='forged', plan='plan', permit='digest-a',
+                                 worker='clerk', handoff=full_document)
+        self.assertEqual(refused['status'], 'handoff_edition_mismatch')
+        self.assertEqual(len(self.manifests(branch, 'sample')), 1)
+        # An old receipt replayed through a foreign journal is not a local decision.
+        envelope = {'id': 'branch-publish', 'action': 'publish-edition',
+                    'input': {'job': 'digest-a', 'worker': 'clerk'}}
+        self.assertIsNone(main.lookup(envelope))
+        self.assertEqual(main.lookup({'id': 'main-register-publish', 'action': 'publish-edition',
+                                      'input': {'job': 'register', 'worker': 'clerk'}})['manifest'],
+                         full)
+        self.assertEqual(branch.lookup({'id': 'branch-a-publish', 'action': 'publish-edition',
+                                        'input': {'job': 'digest-a', 'worker': 'clerk'}})['manifest'],
+                         a)
+        for desk in (main, branch):
+            self.assertTrue(desk.audit()['verified'])
+
+    def test_successor_uses_the_real_new_head_and_the_right_permit(self):
+        main, branch = self.desk('main'), self.desk('branch')
+        for desk in (main, branch):
+            self.install(desk)
+        self.merged(main, 'digest-a', 'digest-a')
+        a = main.command('publish-edition', 'main-a-publish', job='digest-a',
+                         worker='clerk')['manifest']
+        self.merged(main, 'register', 'register', reservation=1200)
+        full = main.command('publish-edition', 'main-register-publish', job='register',
+                            worker='clerk')['manifest']
+        self.write('a.json', main.command('handoff-edition', manifest=a['manifest'],
+                                          peer='branch')['document'])
+        branch.command('adopt-edition', job='digest-a', plan='plan', permit='digest-a',
+                       worker='clerk', handoff=self.read('a.json'))
+
+        # A successor starts from the actual committed digest head, not the old one.
+        self.assertEqual(main.command('start-merge', job='digest-a-2', plan='plan',
+                                      permit='digest-a', worker='clerk',
+                                      reservation=900)['base_edition'], a['manifest'])
+        self.assertEqual(main.command('merge-step', job='digest-a-2', worker='clerk',
+                                      limit=20)['status'], 'merge_ready')
+        successor = self.published(main, 'digest-a-2')
+        self.assertEqual(successor['predecessor'], a['manifest'])
+        self.assertEqual(self.ordinals(main, successor['manifest']), [(0, 0), (1, 2)])
+
+        # The same-numbered old request returns its original result and leaves the head.
+        replay = {'id': 'main-a-publish', 'action': 'publish-edition',
+                  'input': {'job': 'digest-a', 'worker': 'clerk'}}
+        self.assertEqual(main.command('publish-edition', 'main-a-publish', job='digest-a',
+                                      worker='clerk')['manifest'], a)
+        self.assertEqual(main.lookup(replay)['manifest'], a)
+        head_digest = [row for row in main.table('edition_heads') if row['edition'] == 'sample'][0]
+        self.assertEqual(head_digest['manifest'], successor['manifest'])
+
+        # The same sealed material under the other permit must use the full head.
+        self.assertEqual(main.command('start-merge', job='digest-a-2-full', plan='plan',
+                                      permit='register', worker='clerk',
+                                      reservation=1200)['base_edition'], full['manifest'])
+        self.assertEqual(main.command('merge-step', job='digest-a-2-full', worker='clerk',
+                                      limit=20)['status'], 'merge_ready')
+        register = self.published(main, 'digest-a-2-full')
+        self.assertEqual(register['edition'], 'full')
+        self.assertEqual(register['predecessor'], full['manifest'])
+        self.assertEqual(self.ordinals(main, register['manifest']),
+                         [(0, 0), (1, 1), (2, 2), (3, 3)])
+        heads = {row['edition']: row['manifest'] for row in main.table('edition_heads')}
+        self.assertEqual(heads, {'sample': successor['manifest'], 'full': register['manifest']})
+        self.assertEqual(successor['contract']['issuer'], 'digest-editor')
+        self.assertEqual(register['contract']['issuer'], 'records-office')
+        # A successor may build on the adopted branch head as well.
+        self.assertEqual(branch.command('start-merge', job='branch-digest-2', plan='plan',
+                                        permit='digest-a', worker='clerk',
+                                        reservation=900)['base_edition'], a['manifest'])
+        self.assertTrue(main.audit()['verified'])
+        self.assertTrue(branch.audit()['verified'])

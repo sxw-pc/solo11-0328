@@ -41,20 +41,37 @@ def initialize(db, schema):
     db.commit()
 
 
-def apply(db, handlers, raw):
+def envelope(raw):
     if type(raw) is not dict or set(raw) != {'id', 'action', 'input'}:
         raise Refusal('invalid_envelope')
     identifier(raw['id'], 'id')
     identifier(raw['action'], 'action')
-    original = encode(raw)
+    return encode(raw)
+
+
+def recorded(db, raw):
+    """Return this ledger's original outcome for an envelope without re-executing it.
+
+    A receipt only ever belongs to the database whose journal holds it.  It is
+    evidence of a local decision, never a predecessor or an edition head.
+    """
+    original = envelope(raw)
+    found = db.execute('SELECT raw,outcome FROM command_journal WHERE command_id=?',
+                       (raw['id'],)).fetchone()
+    if found is None:
+        return None
+    if found['raw'] != original:
+        return {'status': 'command_id_conflict', 'id': raw['id']}
+    return json.loads(found['outcome'])
+
+
+def apply(db, handlers, raw):
+    original = envelope(raw)
     with db:
         db.execute('BEGIN IMMEDIATE')
-        found = db.execute('SELECT raw,outcome FROM command_journal WHERE command_id=?',
-                           (raw['id'],)).fetchone()
-        if found:
-            if found['raw'] != original:
-                return {'status': 'command_id_conflict', 'id': raw['id']}
-            return json.loads(found['outcome'])
+        found = recorded(db, raw)
+        if found is not None:
+            return found
         db.execute('SAVEPOINT decide')
         try:
             handler = handlers.get(raw['action'])
